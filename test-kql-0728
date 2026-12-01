@@ -3,3 +3,7 @@ if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
 Set-ItemProperty -Path $Path -Name "AllowDxgiScreenCapture" -Value 0 -Type DWord
 Set-ItemProperty -Path $Path -Name "AllowGpuScreenCapture" -Value 0 -Type DWord
 Set-ItemProperty -Path $Path -Name "AllowWindows10ScreenCapture" -Value 0 -Type DWord
+
+
+the three HKCU display capture settings (AllowDxgiScreenCapture, AllowGpuScreenCapture, and AllowWindows10ScreenCapture) are very likely causing the crash in AVD. Because AVD session hosts use virtual RDP display adapters—and SCCM runs in the SYSTEM context during unattended deployments—those user-level registry keys either don't get applied to the user's profile or get overwritten on Snagit's first launch.
+Before rolling out a broader fix, I would like to connect one-on-one with an impacted user to manually apply these registry updates on their AVD machine and validate that Snagit functions properly without crashing.
