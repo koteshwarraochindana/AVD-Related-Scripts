@@ -1,9 +1,272 @@
-$Path = "HKCU:\Software\TechSmith\Features\SnagitV25.0"
-if (-not (Test-Path $Path)) { New-Item -Path $Path -Force | Out-Null }
-Set-ItemProperty -Path $Path -Name "AllowDxgiScreenCapture" -Value 0 -Type DWord
-Set-ItemProperty -Path $Path -Name "AllowGpuScreenCapture" -Value 0 -Type DWord
-Set-ItemProperty -Path $Path -Name "AllowWindows10ScreenCapture" -Value 0 -Type DWord
+# ==========================================================================================
+# AZURE VM OS DISK EXPANSION SCRIPT
+# Uses Existing Azure Session (No Authentication Prompt)
+# Expands Azure Managed Disk and Extends C: Drive Inside Windows
+# Handles Recovery Partition Removal If Present
+# ==========================================================================================
 
+$csvFilePath = "C:\Temp\disk.csv"
 
-the three HKCU display capture settings (AllowDxgiScreenCapture, AllowGpuScreenCapture, and AllowWindows10ScreenCapture) are very likely causing the crash in AVD. Because AVD session hosts use virtual RDP display adapters—and SCCM runs in the SYSTEM context during unattended deployments—those user-level registry keys either don't get applied to the user's profile or get overwritten on Snagit's first launch.
-Before rolling out a broader fix, I would like to connect one-on-one with an impacted user to manually apply these registry updates on their AVD machine and validate that Snagit functions properly without crashing.
+if (!(Test-Path $csvFilePath)) {
+    throw "CSV file not found: $csvFilePath"
+}
+
+$vmsData = Import-Csv -Path $csvFilePath
+
+if ($null -eq $vmsData -or $vmsData.Count -eq 0) {
+    throw "CSV contains no records."
+}
+
+$totalVMs = $vmsData.Count
+$currentIndex = 0
+
+Write-Host ""
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host " STARTING OS DISK EXPANSION PROCESS FOR $totalVMs TARGET MACHINES" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+
+foreach ($row in $vmsData) {
+
+    $currentIndex++
+
+    $subId  = $row.SubscriptionId
+    $rgName = $row.ResourceGroupName
+    $vmName = $row.VMName
+    $sizeGB = [int]$row.NewSizeGB
+
+    Write-Host ""
+    Write-Host "==========================================================================================" -ForegroundColor Gray
+    Write-Host " [$currentIndex / $totalVMs] TARGET HOST: $vmName " -ForegroundColor Black -BackgroundColor Cyan
+    Write-Host " Resource Group: $rgName" -ForegroundColor Gray
+    Write-Host "==========================================================================================" -ForegroundColor Gray
+
+    try {
+
+        # ==================================================================================
+        # Set Subscription Context
+        # ==================================================================================
+        $currentContext = Get-AzContext
+
+        if ($null -eq $currentContext -or $currentContext.Subscription.Id -ne $subId) {
+            Write-Host "[$vmName] Switching subscription context..." -ForegroundColor Yellow
+            Set-AzContext -SubscriptionId $subId -ErrorAction Stop | Out-Null
+        }
+
+        # ==================================================================================
+        # Get VM and OS Disk Information
+        # ==================================================================================
+        $vm = Get-AzVM `
+            -ResourceGroupName $rgName `
+            -Name $vmName `
+            -ErrorAction Stop
+
+        $diskName = $vm.StorageProfile.OsDisk.Name
+
+        $osDisk = Get-AzDisk `
+            -ResourceGroupName $rgName `
+            -DiskName $diskName `
+            -ErrorAction Stop
+
+        $currentDiskSize = $osDisk.DiskSizeGB
+
+        $powerState = (
+            Get-AzVM `
+                -ResourceGroupName $rgName `
+                -Name $vmName `
+                -Status
+        ).Statuses |
+        Where-Object {$_.Code -like "PowerState/*"} |
+        Select-Object -ExpandProperty DisplayStatus
+
+        # ==================================================================================
+        # Resize Azure Managed Disk
+        # ==================================================================================
+        if ($currentDiskSize -lt $sizeGB) {
+
+            Write-Host "[$vmName] Azure OS disk currently $currentDiskSize GB. Expanding to $sizeGB GB..." -ForegroundColor Yellow
+
+            if ($powerState -ne "VM deallocated") {
+
+                Write-Host "[$vmName] Deallocating VM..." -ForegroundColor Yellow
+
+                Stop-AzVM `
+                    -ResourceGroupName $rgName `
+                    -Name $vmName `
+                    -Force `
+                    -NoWait `
+                    -ErrorAction Stop | Out-Null
+
+                do {
+
+                    Start-Sleep -Seconds 15
+
+                    $powerState = (
+                        Get-AzVM `
+                            -ResourceGroupName $rgName `
+                            -Name $vmName `
+                            -Status
+                    ).Statuses |
+                    Where-Object {$_.Code -like "PowerState/*"} |
+                    Select-Object -ExpandProperty DisplayStatus
+
+                } until ($powerState -eq "VM deallocated")
+            }
+
+            $osDisk.DiskSizeGB = $sizeGB
+
+            Update-AzDisk `
+                -ResourceGroupName $rgName `
+                -DiskName $diskName `
+                -Disk $osDisk `
+                -ErrorAction Stop | Out-Null
+
+            Write-Host "[$vmName] Azure disk resized successfully." -ForegroundColor Green
+
+            Write-Host "[$vmName] Starting VM..." -ForegroundColor Yellow
+
+            Start-AzVM `
+                -ResourceGroupName $rgName `
+                -Name $vmName `
+                -ErrorAction Stop | Out-Null
+
+            do {
+
+                Start-Sleep -Seconds 15
+
+                $powerState = (
+                    Get-AzVM `
+                        -ResourceGroupName $rgName `
+                        -Name $vmName `
+                        -Status
+                ).Statuses |
+                Where-Object {$_.Code -like "PowerState/*"} |
+                Select-Object -ExpandProperty DisplayStatus
+
+            } until ($powerState -eq "VM running")
+
+            Start-Sleep -Seconds 30
+        }
+        else {
+
+            Write-Host "[$vmName] Azure OS disk already sized at $currentDiskSize GB." -ForegroundColor Green
+
+            if ($powerState -ne "VM running") {
+
+                Write-Host "[$vmName] Starting VM..." -ForegroundColor Yellow
+
+                Start-AzVM `
+                    -ResourceGroupName $rgName `
+                    -Name $vmName `
+                    -ErrorAction Stop | Out-Null
+
+                do {
+
+                    Start-Sleep -Seconds 15
+
+                    $powerState = (
+                        Get-AzVM `
+                            -ResourceGroupName $rgName `
+                            -Name $vmName `
+                            -Status
+                    ).Statuses |
+                    Where-Object {$_.Code -like "PowerState/*"} |
+                    Select-Object -ExpandProperty DisplayStatus
+
+                } until ($powerState -eq "VM running")
+
+                Start-Sleep -Seconds 30
+            }
+        }
+
+        # ==================================================================================
+        # Extend C: Drive Inside Guest OS
+        # ==================================================================================
+        Write-Host "[$vmName] Extending C: drive inside Windows..." -ForegroundColor Yellow
+
+        $guestScriptBlock = @'
+try {
+
+    Write-Output "Refreshing disk layout..."
+
+    Update-StorageProviderCache -ErrorAction SilentlyContinue
+    Get-Disk | Update-Disk -ErrorAction SilentlyContinue
+
+    Start-Sleep -Seconds 10
+
+    $cPartition = Get-Partition -DriveLetter C
+    $allPartitions = Get-Partition -DiskNumber $cPartition.DiskNumber | Sort-Object Offset
+
+    $recoveryPartition = $allPartitions |
+        Where-Object {
+            $_.Type -eq "Recovery" -and
+            $_.PartitionNumber -gt $cPartition.PartitionNumber
+        }
+
+    if ($recoveryPartition) {
+
+        Write-Output "Recovery partition detected. Removing partition $($recoveryPartition.PartitionNumber)..."
+
+        $removeScript = @"
+select disk $($cPartition.DiskNumber)
+select partition $($recoveryPartition.PartitionNumber)
+delete partition override
+exit
+"@
+
+        $removeFile = "$env:TEMP\RemoveRecovery.txt"
+        $removeScript | Out-File -FilePath $removeFile -Encoding ASCII
+
+        diskpart /s $removeFile
+
+        Start-Sleep -Seconds 10
+    }
+
+    Write-Output "Extending C: drive..."
+
+    $extendScript = @"
+select volume C
+extend
+exit
+"@
+
+    $extendFile = "$env:TEMP\ExtendVolume.txt"
+    $extendScript | Out-File -FilePath $extendFile -Encoding ASCII
+
+    diskpart /s $extendFile
+
+    Write-Output "Final Partition Layout:"
+    Get-Partition | Format-Table -AutoSize | Out-String
+
+    Write-Output "C: drive expansion completed successfully."
+
+}
+catch {
+    Write-Output "ERROR:"
+    Write-Output $_.Exception.Message
+}
+'@
+
+        $commandResult = Invoke-AzVMRunCommand `
+            -ResourceGroupName $rgName `
+            -VMName $vmName `
+            -CommandId 'RunPowerShellScript' `
+            -ScriptString $guestScriptBlock `
+            -ErrorAction Stop
+
+        foreach ($result in $commandResult.Value) {
+            Write-Host $result.Message -ForegroundColor White
+        }
+
+        Write-Host "[$vmName] Process completed successfully." -ForegroundColor Green
+    }
+    catch {
+
+        Write-Host "[$vmName] CRITICAL FAILURE" -ForegroundColor Red
+        Write-Host $_.Exception.Message -ForegroundColor Red
+    }
+}
+
+Write-Host ""
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host " BATCH PROCESS COMPLETED FOR ALL CSV HOSTS" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
