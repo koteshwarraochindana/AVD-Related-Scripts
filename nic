@@ -1,270 +1,250 @@
-# ==============================================================
-# GHOSTED NETWORK ADAPTER INVENTORY - AZURE VM RUN COMMAND
-# Execution Method : Invoke-AzVMRunCommand
-# PowerShell       : 5.1 Compatible
-# Operation        : READ ONLY
-# ==============================================================
 
-$CsvPath    = "C:\Temp\avd_hosts.csv"
-$OutputPath = "C:\Temp\GhostedNIC_Inventory_Results.csv"
+# ============================================================
+# AVD VM RESTART / USER SESSION AUDIT
+# Windows PowerShell 5.1
+# Last 72 Hours
+# ============================================================
 
-$ErrorActionPreference = "Stop"
+$AuditStart = (Get-Date).AddHours(-72)
+
+$SessionLog = "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"
+
+# ------------------------------------------------------------
+# CENTRAL TIME
+# ------------------------------------------------------------
+
+function Format-AuditTime {
+    param([datetime]$Time)
+
+    $CentralTZ = [TimeZoneInfo]::FindSystemTimeZoneById(
+        "Central Standard Time"
+    )
+
+    $Central = [TimeZoneInfo]::ConvertTime(
+        $Time,
+        [TimeZoneInfo]::Local,
+        $CentralTZ
+    )
+
+    $Zone = if ($CentralTZ.IsDaylightSavingTime($Central)) {
+        "CDT"
+    }
+    else {
+        "CST"
+    }
+
+    return "{0} ({1})" -f `
+        $Central.ToString("MM/dd/yyyy hh:mm:ss tt"), $Zone
+}
+
+# ============================================================
+# 1. VM START / RESTART HISTORY
+# ============================================================
 
 Write-Host ""
-Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "       GHOSTED NETWORK ADAPTER INVENTORY" -ForegroundColor Cyan
-Write-Host "       AZURE VM RUN COMMAND" -ForegroundColor Cyan
-Write-Host "======================================================" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "VM START / RESTART HISTORY - LAST 72 HOURS" -ForegroundColor Yellow
+Write-Host "============================================================" -ForegroundColor Cyan
 
-# --------------------------------------------------------------
-# 1. Validate input
-# --------------------------------------------------------------
+$VMEvents = @(
+    Get-WinEvent -FilterHashtable @{
+        LogName = "System"
+        Id = 12, 13, 41, 1074, 6005, 6006, 6008
+        StartTime = $AuditStart
+    } -ErrorAction SilentlyContinue |
+    Sort-Object TimeCreated
+)
 
-if (!(Test-Path $CsvPath)) {
-    throw "CSV file not found: $CsvPath"
+# Event 12 is the primary OS startup indicator.
+$BootEvents = @(
+    $VMEvents | Where-Object { $_.Id -eq 12 }
+)
+
+# Use event 6005 as a fallback if event 12 is unavailable.
+if ($BootEvents.Count -eq 0) {
+    $BootEvents = @(
+        $VMEvents | Where-Object { $_.Id -eq 6005 }
+    )
 }
 
-$VMList = @(Import-Csv -Path $CsvPath)
+$RestartEvents = @(
+    $VMEvents | Where-Object { $_.Id -eq 1074 }
+)
 
-if ($VMList.Count -eq 0) {
-    throw "CSV contains no VM records."
-}
+$UnexpectedRestarts = @(
+    $VMEvents | Where-Object { $_.Id -eq 41 }
+)
 
-$RequiredColumns = @("VMName", "ResourceGroupName", "SubscriptionId")
-
-foreach ($Column in $RequiredColumns) {
-    if ($Column -notin $VMList[0].PSObject.Properties.Name) {
-        throw "Missing required CSV column: $Column"
-    }
-}
-
-$VMList = @($VMList | Where-Object {
-    ![string]::IsNullOrWhiteSpace($_.VMName) -and
-    ![string]::IsNullOrWhiteSpace($_.ResourceGroupName) -and
-    ![string]::IsNullOrWhiteSpace($_.SubscriptionId)
-})
-
-if ($VMList.Count -eq 0) {
-    throw "No valid VM records found in CSV."
-}
-
-Write-Host "CSV Records           : $($VMList.Count)"
-
-# --------------------------------------------------------------
-# 2. Connect to Azure
-# --------------------------------------------------------------
+$UnexpectedShutdowns = @(
+    $VMEvents | Where-Object { $_.Id -eq 6008 }
+)
 
 Write-Host ""
-Write-Host "Checking Azure authentication..." -ForegroundColor Yellow
+Write-Host ("Total VM Starts       : {0}" -f $BootEvents.Count) -ForegroundColor Green
+Write-Host ("Restart Initiations   : {0}" -f $RestartEvents.Count)
+Write-Host ("Unexpected Restarts   : {0}" -f $UnexpectedRestarts.Count)
+Write-Host ("Unexpected Shutdowns  : {0}" -f $UnexpectedShutdowns.Count)
 
-try {
-    $Context = Get-AzContext
+foreach ($Event in $VMEvents) {
 
-    if (!$Context) {
-        Connect-AzAccount | Out-Null
+    $Description = switch ($Event.Id) {
+        12   { "VM / OS STARTED" }
+        13   { "OS SHUTDOWN" }
+        41   { "UNEXPECTED RESTART" }
+        1074 { "SHUTDOWN / RESTART INITIATED" }
+        6005 { "EVENT LOG SERVICE STARTED" }
+        6006 { "EVENT LOG SERVICE STOPPED" }
+        6008 { "UNEXPECTED SHUTDOWN DETECTED" }
+        default { "SYSTEM EVENT" }
     }
-
-    Write-Host "Azure authentication successful." -ForegroundColor Green
-}
-catch {
-    throw "Azure authentication failed: $($_.Exception.Message)"
-}
-
-# --------------------------------------------------------------
-# 3. Remote PowerShell script (short, delimited, size-capped output)
-#    Output format:
-#    GHOSTED_NIC_RESULT|Status|VMName|TotalDevices|GhostedCount|Details
-# --------------------------------------------------------------
-
-$RemoteScript = @'
-$ErrorActionPreference = "Stop"
-try {
-    $Devices = @(Get-PnpDevice -Class Net -ErrorAction Stop)
-    $Ghosted = @($Devices | Where-Object { $_.Present -eq $false })
-
-    $Names = @($Ghosted | ForEach-Object {
-        if ($_.FriendlyName) { $_.FriendlyName } else { $_.InstanceId }
-    })
-
-    $Joined = $Names -join "; "
-    if ($Joined.Length -gt 1500) {
-        $Joined = $Joined.Substring(0, 1500) + "...(truncated)"
-    }
-
-    Write-Output ("GHOSTED_NIC_RESULT|Success|{0}|{1}|{2}|{3}" -f $env:COMPUTERNAME, $Devices.Count, $Ghosted.Count, $Joined)
-}
-catch {
-    $Msg = $_.Exception.Message -replace '[\r\n]+', ' '
-    Write-Output ("GHOSTED_NIC_RESULT|Failed|{0}|0|0|{1}" -f $env:COMPUTERNAME, $Msg)
-}
-'@
-
-# Write the remote script to a temp file and use -ScriptPath
-# (works on every Az.Compute version, unlike -ScriptString)
-$TempScript = Join-Path $env:TEMP "GhostedNIC_Remote.ps1"
-Set-Content -Path $TempScript -Value $RemoteScript -Encoding ASCII -Force
-
-# --------------------------------------------------------------
-# 4. Execute Azure Run Command against each VM
-# --------------------------------------------------------------
-
-$Results = @()
-$Counter = 0
-
-foreach ($VM in $VMList) {
-
-    $Counter++
-
-    $VMName = $VM.VMName.Trim()
-    $RG     = $VM.ResourceGroupName.Trim()
-    $SubId  = $VM.SubscriptionId.Trim()
 
     Write-Host ""
-    Write-Host "[$Counter/$($VMList.Count)] Scanning VM: $VMName" -ForegroundColor Cyan
-    Write-Host "Resource Group: $RG"
-
-    try {
-        # Set subscription context
-        Set-AzContext -SubscriptionId $SubId -ErrorAction Stop | Out-Null
-
-        # Execute using Azure VM Run Command
-        $Response = Invoke-AzVMRunCommand `
-            -ResourceGroupName $RG `
-            -VMName $VMName `
-            -CommandId "RunPowerShellScript" `
-            -ScriptPath $TempScript `
-            -ErrorAction Stop
-
-        # Combine all output messages (stdout and stderr)
-        $Message = ($Response.Value | ForEach-Object { $_.Message }) -join "`n"
-
-        if ($Message -match '(?m)GHOSTED_NIC_RESULT\|([^\r\n]*)') {
-
-            # Status | VM | Total | Count | Details
-            $P = $Matches[1] -split '\|', 5
-
-            $Status  = $P[0]
-            $Details = if ($P.Count -ge 5) { $P[4] } else { "" }
-
-            if ($Status -eq "Success") {
-
-                $Total = [int]$P[2]
-                $Count = [int]$P[3]
-
-                $Results += [PSCustomObject]@{
-                    VMName              = $VMName
-                    ResourceGroupName   = $RG
-                    SubscriptionId      = $SubId
-                    TotalNetworkDevices = $Total
-                    GhostedNICCount     = $Count
-                    GhostedNICDetails   = $Details
-                    ScanStatus          = "Success"
-                    Error               = ""
-                }
-
-                Write-Host "Scan successful. Ghosted NICs: $Count" -ForegroundColor Green
-            }
-            else {
-                throw "Remote enumeration failed: $Details"
-            }
-        }
-        else {
-            $Snippet = $Message
-            if ($Snippet.Length -gt 500) { $Snippet = $Snippet.Substring(0, 500) }
-            throw "No result marker in response. Raw output: [$Snippet]"
-        }
-    }
-    catch {
-        $ErrorMessage = $_.Exception.Message
-
-        Write-Host "Run Command failed: $ErrorMessage" -ForegroundColor Red
-
-        $Results += [PSCustomObject]@{
-            VMName              = $VMName
-            ResourceGroupName   = $RG
-            SubscriptionId      = $SubId
-            TotalNetworkDevices = $null
-            GhostedNICCount     = $null
-            GhostedNICDetails   = ""
-            ScanStatus          = "Run Command Failed"
-            Error               = $ErrorMessage
-        }
-    }
+    Write-Host ("Event              : {0}" -f $Description)
+    Write-Host ("Event ID           : {0}" -f $Event.Id)
+    Write-Host ("Timestamp          : {0}" -f (Format-AuditTime $Event.TimeCreated))
+    Write-Host ("Details            : {0}" -f ($Event.Message -replace "`r?`n", " "))
 }
 
-# Clean up temp script
-if (Test-Path $TempScript) { Remove-Item $TempScript -Force -ErrorAction SilentlyContinue }
-
-# --------------------------------------------------------------
-# 5. Summary
-# --------------------------------------------------------------
-
-$Successful = @($Results | Where-Object { $_.ScanStatus -eq "Success" })
-$Failed     = @($Results | Where-Object { $_.ScanStatus -ne "Success" })
-$Affected   = @($Successful | Where-Object { $_.GhostedNICCount -gt 0 })
-
-$TotalGhosted = 0
-
-if ($Successful.Count -gt 0) {
-    $TotalGhosted = ($Successful | Measure-Object -Property GhostedNICCount -Sum).Sum
-}
+# ============================================================
+# 2. USER DISCONNECT / RECONNECT / LOGOFF HISTORY
+# ============================================================
 
 Write-Host ""
-Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "                 INVENTORY SUMMARY" -ForegroundColor Cyan
-Write-Host "======================================================" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "USER SESSION ACTIVITY - LAST 72 HOURS" -ForegroundColor Yellow
+Write-Host "============================================================" -ForegroundColor Cyan
 
-Write-Host "VMs Listed in CSV      : $($VMList.Count)"
-Write-Host "Successfully Scanned   : $($Successful.Count)" -ForegroundColor Green
-Write-Host "Failed Scans           : $($Failed.Count)" -ForegroundColor Red
-Write-Host "VMs With Ghosted NICs  : $($Affected.Count)" -ForegroundColor Yellow
-Write-Host "Total Ghosted NICs     : $TotalGhosted"
+$SessionEvents = @(
+    Get-WinEvent -FilterHashtable @{
+        LogName = $SessionLog
+        Id = 21, 22, 23, 24, 25, 39, 40
+        StartTime = $AuditStart
+    } -ErrorAction SilentlyContinue |
+    Sort-Object TimeCreated
+)
 
-# --------------------------------------------------------------
-# 6. Display affected VMs
-# --------------------------------------------------------------
+$SessionSummary = @()
+
+foreach ($Event in $SessionEvents) {
+
+    $Message = $Event.Message
+
+    $Activity = switch ($Event.Id) {
+        21 { "USER LOGIN" }
+        22 { "USER SHELL STARTED" }
+        23 { "USER LOGOFF" }
+        24 { "USER DISCONNECTED" }
+        25 { "USER RECONNECTED" }
+        39 { "SESSION DISCONNECTED BY ANOTHER SESSION" }
+        40 { "SESSION DISCONNECT REASON" }
+    }
+
+    # Extract username and session ID from event XML.
+    $Xml = [xml]$Event.ToXml()
+
+    $Data = @{}
+
+    foreach ($Item in $Xml.Event.EventData.Data) {
+        $Data[$Item.Name] = [string]$Item.'#text'
+    }
+
+    $Username = $Data["User"]
+    if (-not $Username) {
+        $Username = $Data["UserName"]
+    }
+
+    $SessionID = $Data["SessionID"]
+
+    # Extract reason code when available.
+    $ReasonCode = $Data["Reason"]
+
+    if (-not $ReasonCode) {
+        $ReasonCode = $Data["ReasonCode"]
+    }
+
+    $SessionSummary += [PSCustomObject]@{
+        Time        = $Event.TimeCreated
+        User        = $Username
+        SessionID   = $SessionID
+        EventID     = $Event.Id
+        Activity    = $Activity
+        ReasonCode  = $ReasonCode
+        Details     = ($Message -replace "`r?`n", " ")
+    }
+}
+
+# Display session counts.
+$DisconnectCount = @(
+    $SessionSummary | Where-Object {
+        $_.EventID -eq 24 -or $_.EventID -eq 39 -or $_.EventID -eq 40
+    }
+).Count
+
+$ReconnectCount = @(
+    $SessionSummary | Where-Object {
+        $_.EventID -eq 25
+    }
+).Count
+
+$LoginCount = @(
+    $SessionSummary | Where-Object {
+        $_.EventID -eq 21
+    }
+).Count
+
+$LogoffCount = @(
+    $SessionSummary | Where-Object {
+        $_.EventID -eq 23
+    }
+).Count
 
 Write-Host ""
-Write-Host "======================================================" -ForegroundColor Cyan
-Write-Host "              AFFECTED VIRTUAL MACHINES" -ForegroundColor Cyan
-Write-Host "======================================================" -ForegroundColor Cyan
+Write-Host ("Total Logins         : {0}" -f $LoginCount) -ForegroundColor Green
+Write-Host ("Total Disconnects    : {0}" -f $DisconnectCount) -ForegroundColor Yellow
+Write-Host ("Total Reconnects     : {0}" -f $ReconnectCount) -ForegroundColor Green
+Write-Host ("Total Logoffs        : {0}" -f $LogoffCount)
 
-if ($Affected.Count -gt 0) {
-    $Affected |
-        Select-Object VMName, GhostedNICCount, GhostedNICDetails |
-        Format-Table -AutoSize -Wrap
-}
-else {
-    Write-Host "No ghosted network adapters found in successfully scanned VMs." -ForegroundColor Green
-}
+# ============================================================
+# 3. DETAILED USER SESSION HISTORY
+# ============================================================
 
-# --------------------------------------------------------------
-# 7. Display failed VMs
-# --------------------------------------------------------------
-
-if ($Failed.Count -gt 0) {
+foreach ($Item in $SessionSummary) {
 
     Write-Host ""
-    Write-Host "======================================================" -ForegroundColor Red
-    Write-Host "                    FAILED SCANS" -ForegroundColor Red
-    Write-Host "======================================================" -ForegroundColor Red
+    Write-Host "------------------------------------------------------------" -ForegroundColor Cyan
 
-    $Failed |
-        Select-Object VMName, ScanStatus, Error |
-        Format-Table -AutoSize -Wrap
+    Write-Host ("Activity             : {0}" -f $Item.Activity)
+    Write-Host ("Username             : {0}" -f $Item.User)
+    Write-Host ("Session ID           : {0}" -f $Item.SessionID)
+    Write-Host ("Event ID             : {0}" -f $Item.EventID)
+    Write-Host ("Timestamp            : {0}" -f (Format-AuditTime $Item.Time))
+
+    if ($Item.ReasonCode) {
+        Write-Host ("Reason Code          : {0}" -f $Item.ReasonCode)
+    }
+
+    Write-Host ("Event Details        : {0}" -f $Item.Details)
 }
 
-# --------------------------------------------------------------
-# 8. Export results
-# --------------------------------------------------------------
-
-$OutDir = Split-Path $OutputPath -Parent
-if ($OutDir -and !(Test-Path $OutDir)) {
-    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-}
-
-$Results | Export-Csv -Path $OutputPath -NoTypeInformation -Force
+# ============================================================
+# 4. SUMMARY
+# ============================================================
 
 Write-Host ""
-Write-Host "Full inventory exported to: $OutputPath" -ForegroundColor Green
-Write-Host "Inventory completed." -ForegroundColor Green
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "AVD AUDIT SUMMARY" -ForegroundColor Yellow
+Write-Host "============================================================" -ForegroundColor Cyan
+
+Write-Host ("VM Starts            : {0}" -f $BootEvents.Count)
+Write-Host ("Restart Initiations  : {0}" -f $RestartEvents.Count)
+Write-Host ("Unexpected Restarts  : {0}" -f $UnexpectedRestarts.Count)
+Write-Host ("Unexpected Shutdowns : {0}" -f $UnexpectedShutdowns.Count)
+Write-Host ("User Logins          : {0}" -f $LoginCount)
+Write-Host ("User Disconnects     : {0}" -f $DisconnectCount)
+Write-Host ("User Reconnects      : {0}" -f $ReconnectCount)
+Write-Host ("User Logoffs         : {0}" -f $LogoffCount)
+
+Write-Host ""
+Write-Host "============================================================" -ForegroundColor Green
+Write-Host "AVD SESSION AUDIT COMPLETED" -ForegroundColor Green
+Write-Host "============================================================" -ForegroundColor Green
