@@ -1,250 +1,511 @@
 
 # ============================================================
-# AVD VM RESTART / USER SESSION AUDIT
-# Windows PowerShell 5.1
-# Last 72 Hours
+# AVD COMPLETE OFFLINE WINDOWS OS DIAGNOSTIC
+# Windows PowerShell 5.1 Compatible
+#
+# Run from: New Recovery VM
+# Original OS disk: F:
+# Investigation period: Last 30 days
+#
+# READ-ONLY DIAGNOSTICS
+# No updates removed
+# No Windows files repaired
+# No boot configuration modified
 # ============================================================
 
-$AuditStart = (Get-Date).AddHours(-72)
+$ErrorActionPreference = "Continue"
 
-$SessionLog = "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-# ------------------------------------------------------------
-# CENTRAL TIME
-# ------------------------------------------------------------
+$OfflineWindows = "F:\Windows"
+$OfflineLogs = "$OfflineWindows\System32\winevt\Logs"
 
-function Format-AuditTime {
-    param([datetime]$Time)
+$OutputFolder = "C:\AVD-LogReview"
 
-    $CentralTZ = [TimeZoneInfo]::FindSystemTimeZoneById(
-        "Central Standard Time"
+$DaysToCheck = 30
+$MaxEvents = 20000
+
+$Since = (Get-Date).AddDays(-$DaysToCheck)
+
+New-Item -ItemType Directory `
+    -Path $OutputFolder `
+    -Force | Out-Null
+
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
+
+function Write-Report {
+    param(
+        [string]$Message,
+        [string]$Color = "White"
     )
 
-    $Central = [TimeZoneInfo]::ConvertTime(
-        $Time,
-        [TimeZoneInfo]::Local,
-        $CentralTZ
+    Write-Host $Message -ForegroundColor $Color
+}
+
+function Export-Text {
+    param(
+        [string]$Path,
+        [string]$Content
     )
 
-    $Zone = if ($CentralTZ.IsDaylightSavingTime($Central)) {
-        "CDT"
+    $Content | Out-File -FilePath $Path `
+        -Encoding UTF8 -Append
+}
+
+# ============================================================
+# VERIFY ORIGINAL WINDOWS INSTALLATION
+# ============================================================
+
+Write-Report "" Cyan
+Write-Report "============================================================" Cyan
+Write-Report "AVD OFFLINE WINDOWS DIAGNOSTIC" Yellow
+Write-Report "============================================================" Cyan
+
+Write-Report "Original Windows: $OfflineWindows"
+Write-Report "Investigation Period: Last $DaysToCheck Days"
+Write-Report "Output Directory: $OutputFolder"
+
+if (-not (Test-Path "$OfflineWindows\System32\winevt\Logs")) {
+
+    Write-Report "ERROR: Windows event log directory not found." Red
+
+    Write-Report "Verify the attached disk drive letter." Yellow
+
+    exit
+}
+
+Write-Report "Original Windows installation detected." Green
+
+# ============================================================
+# 1. EVENT LOG EXTRACTION
+# ============================================================
+
+Write-Report ""
+Write-Report "============================================================" Cyan
+Write-Report "1. WINDOWS EVENT LOG ANALYSIS" Yellow
+Write-Report "============================================================" Cyan
+
+$LogDefinitions = @(
+
+    @{
+        Name = "System"
+        File = "System.evtx"
+        IDs = @(12,13,41,1001,1074,6005,6006,6008,
+                7000,7001,7009,7011,7023,7026)
+    }
+
+    @{
+        Name = "Application"
+        File = "Application.evtx"
+        IDs = @(1000,1001,1002,1026)
+    }
+
+    @{
+        Name = "Setup"
+        File = "Setup.evtx"
+        IDs = @()
+    }
+
+    @{
+        Name = "WindowsUpdate"
+        File = "Microsoft-Windows-WindowsUpdateClient%4Operational.evtx"
+        IDs = @(19,20,21,25,31,34)
+    }
+
+    @{
+        Name = "KernelBoot"
+        File = "Microsoft-Windows-Kernel-Boot%4Operational.evtx"
+        IDs = @()
+    }
+
+)
+
+$AllResults = @()
+
+foreach ($Log in $LogDefinitions) {
+
+    $LogPath = Join-Path $OfflineLogs $Log.File
+
+    Write-Report ""
+    Write-Report "Reading: $($Log.Name)" Cyan
+
+    if (-not (Test-Path $LogPath)) {
+
+        Write-Report "Log not found: $($Log.File)" Yellow
+
+        continue
+    }
+
+    try {
+
+        $Events = @(
+            Get-WinEvent -Path $LogPath `
+                -MaxEvents $MaxEvents `
+                -ErrorAction Stop
+        )
+
+        if ($Log.IDs.Count -gt 0) {
+
+            $Events = @(
+                $Events | Where-Object {
+                    $_.Id -in $Log.IDs
+                }
+            )
+        }
+
+        $Events = @(
+            $Events | Where-Object {
+                $_.TimeCreated -ge $Since
+            }
+        )
+
+        foreach ($Event in $Events) {
+
+            $AllResults += [PSCustomObject]@{
+
+                Time = $Event.TimeCreated
+
+                Log = $Log.Name
+
+                EventID = $Event.Id
+
+                Provider = $Event.ProviderName
+
+                Level = $Event.LevelDisplayName
+
+                Message = $Event.Message
+
+            }
+        }
+
+        Write-Report "Events collected: $($Events.Count)" Green
+
+    }
+    catch {
+
+        Write-Report "Unable to read $($Log.Name)" Yellow
+
+        Write-Report $_.Exception.Message Yellow
+
+    }
+}
+
+# ============================================================
+# 2. EXPORT ALL EVENT LOGS
+# ============================================================
+
+Write-Report ""
+Write-Report "2. EXPORTING EVENT REPORTS" Cyan
+
+$AllResults = @(
+    $AllResults | Sort-Object Time
+)
+
+$AllCSV = "$OutputFolder\AVD_All_Events.csv"
+
+$AllTXT = "$OutputFolder\AVD_All_Events.txt"
+
+$AllResults |
+    Export-Csv -Path $AllCSV `
+        -NoTypeInformation -Encoding UTF8
+
+$AllResults |
+    Format-List Time,Log,EventID,Provider,Level,Message |
+    Out-String -Width 300 |
+    Out-File $AllTXT -Encoding UTF8
+
+Write-Report "Event reports exported." Green
+
+# ============================================================
+# 3. CRITICAL SYSTEM EVENTS
+# ============================================================
+
+Write-Report ""
+Write-Report "3. CRITICAL SYSTEM EVENTS" Cyan
+
+$CriticalIDs = @(
+    41,1001,1074,6008,7000,7001,
+    7009,7011,7023,7026
+)
+
+$CriticalEvents = @(
+    $AllResults | Where-Object {
+        $_.Log -eq "System" -and
+        $_.EventID -in $CriticalIDs
+    }
+)
+
+$CriticalCSV = "$OutputFolder\AVD_Critical_Events.csv"
+
+$CriticalEvents |
+    Export-Csv -Path $CriticalCSV `
+        -NoTypeInformation -Encoding UTF8
+
+foreach ($Event in $CriticalEvents) {
+
+    Write-Report ""
+    Write-Report "--------------------------------------------" DarkCyan
+
+    Write-Report "Time: $($Event.Time)"
+    Write-Report "Event ID: $($Event.EventID)"
+    Write-Report "Provider: $($Event.Provider)"
+    Write-Report "Level: $($Event.Level)"
+    Write-Report "Message: $($Event.Message)"
+
+}
+
+# ============================================================
+# 4. WINDOWS UPDATE EVENTS
+# ============================================================
+
+Write-Report ""
+Write-Report "============================================================" Cyan
+Write-Report "4. WINDOWS UPDATE INVESTIGATION" Yellow
+Write-Report "============================================================" Cyan
+
+$UpdateEvents = @(
+    $AllResults | Where-Object {
+        $_.Log -eq "WindowsUpdate"
+    }
+)
+
+$UpdateCSV = "$OutputFolder\AVD_Windows_Update_Events.csv"
+
+$UpdateEvents |
+    Export-Csv -Path $UpdateCSV `
+        -NoTypeInformation -Encoding UTF8
+
+foreach ($Event in $UpdateEvents) {
+
+    Write-Report ""
+    Write-Report "--------------------------------------------" DarkCyan
+
+    Write-Report "Time: $($Event.Time)"
+    Write-Report "Event ID: $($Event.EventID)"
+    Write-Report "Message: $($Event.Message)"
+
+}
+
+Write-Report ""
+Write-Report "Windows Update Event Count: $($UpdateEvents.Count)" Green
+
+# ============================================================
+# 5. WINDOWS UPDATE SERVICING / CBS LOG
+# ============================================================
+
+Write-Report ""
+Write-Report "============================================================" Cyan
+Write-Report "5. WINDOWS CBS LOG INVESTIGATION" Yellow
+Write-Report "============================================================" Cyan
+
+$CBSLog = "$OfflineWindows\Logs\CBS\CBS.log"
+
+$CBSErrors = "$OutputFolder\AVD_CBS_Errors.txt"
+
+if (Test-Path $CBSLog) {
+
+    Write-Report "Reading CBS.log..." Cyan
+
+    $CBSMatches = @(
+        Get-Content $CBSLog -Tail 10000 |
+        Select-String -Pattern `
+            "error|failed|failure|corrupt|rollback|0x800f|0x8007|pending|revert" `
+            -Context 1,2
+    )
+
+    if ($CBSMatches.Count -gt 0) {
+
+        $CBSMatches |
+            Out-String -Width 300 |
+            Out-File $CBSErrors -Encoding UTF8
+
+        Write-Report "CBS findings: $($CBSMatches.Count)" Yellow
+
     }
     else {
-        "CST"
+
+        "No matching CBS entries in the last 10000 lines." |
+            Out-File $CBSErrors -Encoding UTF8
+
+        Write-Report "No matching CBS entries found." Green
+
     }
 
-    return "{0} ({1})" -f `
-        $Central.ToString("MM/dd/yyyy hh:mm:ss tt"), $Zone
+}
+else {
+
+    Write-Report "CBS.log not found." Yellow
+
 }
 
 # ============================================================
-# 1. VM START / RESTART HISTORY
+# 6. DISM LOG INVESTIGATION
 # ============================================================
 
-Write-Host ""
-Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "VM START / RESTART HISTORY - LAST 72 HOURS" -ForegroundColor Yellow
-Write-Host "============================================================" -ForegroundColor Cyan
+Write-Report ""
+Write-Report "============================================================" Cyan
+Write-Report "6. DISM LOG INVESTIGATION" Yellow
+Write-Report "============================================================" Cyan
 
-$VMEvents = @(
-    Get-WinEvent -FilterHashtable @{
-        LogName = "System"
-        Id = 12, 13, 41, 1074, 6005, 6006, 6008
-        StartTime = $AuditStart
-    } -ErrorAction SilentlyContinue |
-    Sort-Object TimeCreated
-)
+$DISMLog = "$OfflineWindows\Logs\DISM\dism.log"
 
-# Event 12 is the primary OS startup indicator.
-$BootEvents = @(
-    $VMEvents | Where-Object { $_.Id -eq 12 }
-)
+$DISMOutput = "$OutputFolder\AVD_DISM_Errors.txt"
 
-# Use event 6005 as a fallback if event 12 is unavailable.
-if ($BootEvents.Count -eq 0) {
-    $BootEvents = @(
-        $VMEvents | Where-Object { $_.Id -eq 6005 }
+if (Test-Path $DISMLog) {
+
+    $DISMMatches = @(
+        Get-Content $DISMLog -Tail 10000 |
+        Select-String -Pattern `
+            "error|failed|failure|corrupt|0x800f|0x8007" `
+            -Context 1,2
     )
+
+    $DISMMatches |
+        Out-String -Width 300 |
+        Out-File $DISMOutput -Encoding UTF8
+
+    Write-Report "DISM matching entries: $($DISMMatches.Count)" Green
+
 }
+else {
 
-$RestartEvents = @(
-    $VMEvents | Where-Object { $_.Id -eq 1074 }
-)
+    Write-Report "DISM log not found." Yellow
 
-$UnexpectedRestarts = @(
-    $VMEvents | Where-Object { $_.Id -eq 41 }
-)
-
-$UnexpectedShutdowns = @(
-    $VMEvents | Where-Object { $_.Id -eq 6008 }
-)
-
-Write-Host ""
-Write-Host ("Total VM Starts       : {0}" -f $BootEvents.Count) -ForegroundColor Green
-Write-Host ("Restart Initiations   : {0}" -f $RestartEvents.Count)
-Write-Host ("Unexpected Restarts   : {0}" -f $UnexpectedRestarts.Count)
-Write-Host ("Unexpected Shutdowns  : {0}" -f $UnexpectedShutdowns.Count)
-
-foreach ($Event in $VMEvents) {
-
-    $Description = switch ($Event.Id) {
-        12   { "VM / OS STARTED" }
-        13   { "OS SHUTDOWN" }
-        41   { "UNEXPECTED RESTART" }
-        1074 { "SHUTDOWN / RESTART INITIATED" }
-        6005 { "EVENT LOG SERVICE STARTED" }
-        6006 { "EVENT LOG SERVICE STOPPED" }
-        6008 { "UNEXPECTED SHUTDOWN DETECTED" }
-        default { "SYSTEM EVENT" }
-    }
-
-    Write-Host ""
-    Write-Host ("Event              : {0}" -f $Description)
-    Write-Host ("Event ID           : {0}" -f $Event.Id)
-    Write-Host ("Timestamp          : {0}" -f (Format-AuditTime $Event.TimeCreated))
-    Write-Host ("Details            : {0}" -f ($Event.Message -replace "`r?`n", " "))
 }
 
 # ============================================================
-# 2. USER DISCONNECT / RECONNECT / LOGOFF HISTORY
+# 7. WINDOWS UPDATE PACKAGE INVENTORY
 # ============================================================
 
-Write-Host ""
-Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "USER SESSION ACTIVITY - LAST 72 HOURS" -ForegroundColor Yellow
-Write-Host "============================================================" -ForegroundColor Cyan
+Write-Report ""
+Write-Report "============================================================" Cyan
+Write-Report "7. WINDOWS UPDATE PACKAGE INVENTORY" Yellow
+Write-Report "============================================================" Cyan
 
-$SessionEvents = @(
-    Get-WinEvent -FilterHashtable @{
-        LogName = $SessionLog
-        Id = 21, 22, 23, 24, 25, 39, 40
-        StartTime = $AuditStart
-    } -ErrorAction SilentlyContinue |
-    Sort-Object TimeCreated
-)
+$PackageOutput = "$OutputFolder\AVD_Installed_Packages.txt"
 
-$SessionSummary = @()
+Write-Report "Running offline DISM package query..." Cyan
 
-foreach ($Event in $SessionEvents) {
+$DISMCommand = "$env:SystemRoot\System32\dism.exe"
 
-    $Message = $Event.Message
+$PackageResult = & $DISMCommand `
+    /Image:$OfflineWindows `
+    /Get-Packages `
+    /Format:Table 2>&1
 
-    $Activity = switch ($Event.Id) {
-        21 { "USER LOGIN" }
-        22 { "USER SHELL STARTED" }
-        23 { "USER LOGOFF" }
-        24 { "USER DISCONNECTED" }
-        25 { "USER RECONNECTED" }
-        39 { "SESSION DISCONNECTED BY ANOTHER SESSION" }
-        40 { "SESSION DISCONNECT REASON" }
-    }
+$PackageResult |
+    Out-File $PackageOutput -Encoding UTF8
 
-    # Extract username and session ID from event XML.
-    $Xml = [xml]$Event.ToXml()
+Write-Report "Package inventory exported." Green
 
-    $Data = @{}
+# ============================================================
+# 8. CHECK PENDING SERVICING ACTIONS
+# ============================================================
 
-    foreach ($Item in $Xml.Event.EventData.Data) {
-        $Data[$Item.Name] = [string]$Item.'#text'
-    }
+Write-Report ""
+Write-Report "8. PENDING SERVICING CHECK" Cyan
 
-    $Username = $Data["User"]
-    if (-not $Username) {
-        $Username = $Data["UserName"]
-    }
+$PendingFile = "$OfflineWindows\WinSxS\pending.xml"
 
-    $SessionID = $Data["SessionID"]
+$PendingReport = "$OutputFolder\AVD_Pending_Actions.txt"
 
-    # Extract reason code when available.
-    $ReasonCode = $Data["Reason"]
+if (Test-Path $PendingFile) {
 
-    if (-not $ReasonCode) {
-        $ReasonCode = $Data["ReasonCode"]
-    }
+    "Pending.xml exists on the offline Windows installation." |
+        Out-File $PendingReport -Encoding UTF8
 
-    $SessionSummary += [PSCustomObject]@{
-        Time        = $Event.TimeCreated
-        User        = $Username
-        SessionID   = $SessionID
-        EventID     = $Event.Id
-        Activity    = $Activity
-        ReasonCode  = $ReasonCode
-        Details     = ($Message -replace "`r?`n", " ")
-    }
+    Write-Report "Pending.xml EXISTS." Yellow
+
 }
+else {
 
-# Display session counts.
-$DisconnectCount = @(
-    $SessionSummary | Where-Object {
-        $_.EventID -eq 24 -or $_.EventID -eq 39 -or $_.EventID -eq 40
-    }
-).Count
+    "Pending.xml was not found." |
+        Out-File $PendingReport -Encoding UTF8
 
-$ReconnectCount = @(
-    $SessionSummary | Where-Object {
-        $_.EventID -eq 25
-    }
-).Count
+    Write-Report "Pending.xml not found." Green
 
-$LoginCount = @(
-    $SessionSummary | Where-Object {
-        $_.EventID -eq 21
-    }
-).Count
-
-$LogoffCount = @(
-    $SessionSummary | Where-Object {
-        $_.EventID -eq 23
-    }
-).Count
-
-Write-Host ""
-Write-Host ("Total Logins         : {0}" -f $LoginCount) -ForegroundColor Green
-Write-Host ("Total Disconnects    : {0}" -f $DisconnectCount) -ForegroundColor Yellow
-Write-Host ("Total Reconnects     : {0}" -f $ReconnectCount) -ForegroundColor Green
-Write-Host ("Total Logoffs        : {0}" -f $LogoffCount)
-
-# ============================================================
-# 3. DETAILED USER SESSION HISTORY
-# ============================================================
-
-foreach ($Item in $SessionSummary) {
-
-    Write-Host ""
-    Write-Host "------------------------------------------------------------" -ForegroundColor Cyan
-
-    Write-Host ("Activity             : {0}" -f $Item.Activity)
-    Write-Host ("Username             : {0}" -f $Item.User)
-    Write-Host ("Session ID           : {0}" -f $Item.SessionID)
-    Write-Host ("Event ID             : {0}" -f $Item.EventID)
-    Write-Host ("Timestamp            : {0}" -f (Format-AuditTime $Item.Time))
-
-    if ($Item.ReasonCode) {
-        Write-Host ("Reason Code          : {0}" -f $Item.ReasonCode)
-    }
-
-    Write-Host ("Event Details        : {0}" -f $Item.Details)
 }
 
 # ============================================================
-# 4. SUMMARY
+# 9. WINDOWS CRASH DUMP INVENTORY
 # ============================================================
 
-Write-Host ""
-Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "AVD AUDIT SUMMARY" -ForegroundColor Yellow
-Write-Host "============================================================" -ForegroundColor Cyan
+Write-Report ""
+Write-Report "9. WINDOWS CRASH DUMP INVESTIGATION" Cyan
 
-Write-Host ("VM Starts            : {0}" -f $BootEvents.Count)
-Write-Host ("Restart Initiations  : {0}" -f $RestartEvents.Count)
-Write-Host ("Unexpected Restarts  : {0}" -f $UnexpectedRestarts.Count)
-Write-Host ("Unexpected Shutdowns : {0}" -f $UnexpectedShutdowns.Count)
-Write-Host ("User Logins          : {0}" -f $LoginCount)
-Write-Host ("User Disconnects     : {0}" -f $DisconnectCount)
-Write-Host ("User Reconnects      : {0}" -f $ReconnectCount)
-Write-Host ("User Logoffs         : {0}" -f $LogoffCount)
+$DumpFolder = "$OfflineWindows\Minidump"
 
-Write-Host ""
-Write-Host "============================================================" -ForegroundColor Green
-Write-Host "AVD SESSION AUDIT COMPLETED" -ForegroundColor Green
-Write-Host "============================================================" -ForegroundColor Green
+$DumpReport = "$OutputFolder\AVD_Crash_Dumps.csv"
+
+if (Test-Path $DumpFolder) {
+
+    $Dumps = @(
+        Get-ChildItem $DumpFolder -File -ErrorAction SilentlyContinue |
+        Select-Object Name,Length,CreationTime,LastWriteTime,FullName
+    )
+
+    $Dumps |
+        Export-Csv $DumpReport -NoTypeInformation -Encoding UTF8
+
+    Write-Report "Minidump files found: $($Dumps.Count)" Green
+
+}
+else {
+
+    Write-Report "Minidump folder not found." Yellow
+
+}
+
+$MemoryDump = "$OfflineWindows\MEMORY.DMP"
+
+if (Test-Path $MemoryDump) {
+
+    Write-Report "MEMORY.DMP exists." Yellow
+
+}
+else {
+
+    Write-Report "MEMORY.DMP not found." DarkYellow
+
+}
+
+# ============================================================
+# 10. FINAL SUMMARY
+# ============================================================
+
+Write-Report ""
+Write-Report "============================================================" Cyan
+Write-Report "FINAL AVD DIAGNOSTIC SUMMARY" Yellow
+Write-Report "============================================================" Cyan
+
+Write-Report "Total Events: $($AllResults.Count)"
+Write-Report "Critical Events: $($CriticalEvents.Count)"
+Write-Report "Windows Update Events: $($UpdateEvents.Count)"
+Write-Report "CBS Findings: $($CBSMatches.Count)"
+Write-Report "DISM Findings: $($DISMMatches.Count)"
+
+Write-Report ""
+Write-Report "REPORT LOCATION:" Green
+Write-Report $OutputFolder Green
+
+Write-Report ""
+Write-Report "GENERATED REPORTS:" Cyan
+
+Get-ChildItem $OutputFolder -File |
+    Select-Object Name,Length,LastWriteTime |
+    Format-Table -AutoSize
+
+Write-Report ""
+Write-Report "============================================================" Green
+Write-Report "AVD OFFLINE DIAGNOSTIC COMPLETED" Green
+Write-Report "============================================================" Green
+
+# ============================================================
+# OPEN OUTPUT FOLDER
+# ============================================================
+
+Invoke-Item $OutputFolder
