@@ -1,13 +1,1 @@
-cd F:\Windows\CCM\Logs
-
-# Every KB mentioned in the install handler, with timestamps
-Select-String -Path UpdatesHandler*.log -Pattern 'KB\d{6,7}' |
-  Select-Object -Last 40
-
-# Install results and reboot-required codes
-Select-String -Path UpdatesHandler*.log -Pattern 'Installation (job|result)|3010|HRESULT|failed' |
-  Select-Object -Last 40
-
-# Same, from the WUA side
-Select-String -Path WUAHandler*.log -Pattern 'Installing update|Update .* (installed|failed)|0x8' |
-  Select-Object -Last 40
+sfc /scannow /offbootdir=d:\ /offwindir=d:\windows /offlogfile=c:\log.txt
