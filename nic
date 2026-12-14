@@ -1,1 +1,7 @@
-takeown /f D:\Windows\WinSxS\pending.xml /a && icacls D:\Windows\WinSxS\pending.xml /grant Administrators:F && ren D:\Windows\WinSxS\pending.xml pending.xml.bak && dism /Image:D:\ /Remove-Package /PackageName:Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.9974.1.23 && sfc /scannow /offbootdir=D:\ /offwindir=D:\Windows /offlogfile=C:\sfclog.txt
+$file = "D:\Windows\WinSxS\pending.xml"
+$acl = Get-Acl $file
+$admin = New-Object System.Security.Principal.NTAccount("Builtin", "Administrators")
+$acl.SetOwner($admin)
+Set-Acl -Path $file -AclObject $acl
+icacls $file /grant Administrators:F
+Rename-Item -Path $file -NewName "pending.xml.bak"
