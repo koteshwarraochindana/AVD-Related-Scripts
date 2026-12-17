@@ -3,3 +3,38 @@ $stage = "C:\Temp\AzOfflineModules"
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Save-Module -Name Az.Accounts, Az.Compute -Path $stage -Repository PSGallery -Force
 Compress-Archive -Path "$stage\*" -DestinationPath "C:\Temp\AzOfflineModules.zip" -Force
+
+
+
+
+
+@echo off
+setlocal
+title Build Offline Azure Modules Zip
+
+echo ============================================================
+echo  DOWNLOADING Az.Accounts AND Az.Compute FOR OFFLINE USE
+echo ============================================================
+echo.
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " ^
+    "$stage = 'C:\Temp\AzOfflineModules'; " ^
+    "$zip = 'C:\Temp\AzOfflineModules.zip'; " ^
+    "if (Test-Path $stage) { Remove-Item -Path $stage -Recurse -Force }; " ^
+    "New-Item -ItemType Directory -Path $stage -Force | Out-Null; " ^
+    "Write-Host 'Downloading Az.Accounts and Az.Compute...' -ForegroundColor Cyan; " ^
+    "Save-Module -Name Az.Accounts, Az.Compute -Path $stage -Repository PSGallery -Force -ErrorAction Stop; " ^
+    "Write-Host 'Creating zip archive...' -ForegroundColor Cyan; " ^
+    "Compress-Archive -Path \"$stage\*\" -DestinationPath $zip -Force -ErrorAction Stop; " ^
+    "Remove-Item -Path $stage -Recurse -Force; " ^
+    "Write-Host ('Done: ' + $zip) -ForegroundColor Green"
+
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Download or zip failed. Check internet access and try again.
+)
+
+echo.
+pause
+endlocal
