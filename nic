@@ -1,12 +1,5 @@
-# 1. Force TLS 1.2 for this session
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-# 2. Register PSGallery as a trusted repository
-Register-PSRepository -Default -ErrorAction SilentlyContinue
-Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-
-# 3. Install the required Azure modules
-Install-Module -Name Az.Accounts, Az.Compute -Scope CurrentUser -Repository PSGallery -Force -AllowClobber
-
-# 4. Verify installation
-Get-Module -ListAvailable Az.Accounts, Az.Compute
+$stage = "C:\Temp\AzOfflineModules"
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+Save-Module -Name Az.Accounts, Az.Compute -Path $stage -Repository PSGallery -Force
+Compress-Archive -Path "$stage\*" -DestinationPath "C:\Temp\AzOfflineModules.zip" -Force
