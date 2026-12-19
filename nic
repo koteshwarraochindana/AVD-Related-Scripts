@@ -1,50 +1,105 @@
-  65538  Listen                      
+# AVD Disconnect & Root Cause Audit (Human-Readable Output - CST)
+$LookbackHours = 24
+$StartTime = (Get-Date).AddHours(-$LookbackHours)
+$CST = [System.TimeZoneInfo]::FindSystemTimeZoneById("Central Standard Time")
 
-[2] REBOOTS, CRASHES & TERMSERVICE EVENTS
+function To-CST ($Date) {
+    if ($Date) { return ([System.TimeZoneInfo]::ConvertTime($Date, $CST)).ToString("MM/dd/yyyy hh:mm:ss tt") }
+    return "N/A"
+}
 
-Time_CST                 Id Source   Summary                                                                           
---------                 -- ------   -------                                                                           
-12/18/2026 06:19:26 PM 6005 EventLog The Event log service was started.                                                
-12/18/2026 05:27:05 PM 1074 User32   The process C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5...
-12/18/2026 06:22:17 AM 6005 EventLog The Event log service was started.                                                
-12/17/2026 09:51:57 PM 1074 User32   The process C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5...
+function Get-ReasonDescription ($Code) {
+    switch ($Code) {
+        0  { "NETWORK DROP: Client stopped responding (Wi-Fi/VPN/ISP loss or closed app)" }
+        5  { "SESSION REPLACED: User reconnected from another device/window" }
+        11 { "USER/ADMIN ACTION: User clicked Disconnect or Admin ended session" }
+        12 { "LOGON/PROFILE DROP: Disconnected during initial session/GPO setup" }
+        25 { "VM RESTART/SHUTDOWN: OS rebooted or shut down (Check Event 1074)" }
+        default { "OTHER DISCONNECT (Code $Code)" }
+    }
+}
 
+Write-Host "======================================================================" -ForegroundColor Cyan
+Write-Host " AVD ROOT CAUSE DIAGNOSTIC : $env:COMPUTERNAME (Last $LookbackHours Hrs - CST)" -ForegroundColor Cyan
+Write-Host "======================================================================" -ForegroundColor Cyan
 
-[3] SESSION DISCONNECTS & LOGOFFS (LocalSessionManager)
+# 1. Host Reboots & Shutdowns
+Write-Host "`n[1] VM REBOOTS, CRASHES & SHUTDOWNS" -ForegroundColor Yellow
+$SysEvents = Get-WinEvent -FilterHashtable @{
+    LogName   = 'System'
+    Id        = 41, 1074, 6008, 7031, 7034
+    StartTime = $StartTime
+} -ErrorAction SilentlyContinue | Where-Object {
+    $_.Id -in @(41, 1074, 6008) -or $_.Message -match 'TermService|Remote Desktop|wvchelper'
+}
 
-Time_CST               Id Details                                                                                      
---------               -- -------                                                                                      
-12/18/2026 05:27:19 PM 24 Remote Desktop Services: Session has been disconnected: User: ADHCSCINT\U333264 Session ID:  
-                          3 Source Network Address:                                                                    
-12/18/2026 05:27:19 PM 40 Session 3 has been disconnected, reason code 25                                              
-12/18/2026 05:27:18 PM 23 Remote Desktop Services: Session logoff succeeded: User: ADHCSCINT\U333264 Session ID: 3     
-12/18/2026 04:10:21 PM 40 Session 3 has been disconnected, reason code 5                                               
-12/18/2026 03:48:27 PM 24 Remote Desktop Services: Session has been disconnected: User: ADHCSCINT\U333264 Session ID:  
-                          3 Source Network Address:                                                                    
-12/18/2026 03:48:25 PM 40 Session 3 has been disconnected, reason code 0                                               
-12/18/2026 06:26:01 AM 40 Session 2 has been disconnected, reason code 12                                              
-12/17/2026 09:52:22 PM 24 Remote Desktop Services: Session has been disconnected: User: ADHCSCINT\U333264 Session ID:  
-                          2 Source Network Address:                                                                    
-12/17/2026 09:52:22 PM 40 Session 2 has been disconnected, reason code 25                                              
-12/17/2026 09:52:21 PM 23 Remote Desktop Services: Session logoff succeeded: User: ADHCSCINT\U333264 Session ID: 2     
+if ($SysEvents) {
+    $SysEvents | ForEach-Object {
+        $Cause = switch ($_.Id) {
+            41   { "UNEXPECTED CRASH / POWER LOSS (BSOD or Azure host freeze)" }
+            6008 { "UNEXPECTED SHUTDOWN (Previous shutdown was abrupt)" }
+            1074 {
+                if ($_.Message -match 'StartMenuExperienceHost') { "USER INITIATED: User clicked Shut down/Restart in Start Menu" }
+                elseif ($_.Message -match 'wvchelper|rdagent')   { "AVD AGENT/NERDIO: Automated scale/maintenance restart" }
+                elseif ($_.Message -match 'ccmexec|TiWorker')    { "PATCHING: SCCM or Windows Update restart" }
+                else { "PLANNED RESTART/SHUTDOWN: " + ($_.Message -split "`r?`n")[0] }
+            }
+            default { "SERVICE FAILURE: TermService/AVD Agent crashed" }
+        }
+        [PSCustomObject]@{
+            Time_CST = To-CST $_.TimeCreated
+            EventID  = $_.Id
+            Actual_Cause = $Cause
+        }
+    } | Format-Table -AutoSize -Wrap
+} else {
+    Write-Host "HEALTHY: No VM crashes, unexpected reboots, or TermService failures." -ForegroundColor Green
+}
 
+# 2. Session Disconnects Translated to Root Cause
+Write-Host "[2] USER SESSION DISCONNECTS (TRANSLATED)" -ForegroundColor Yellow
+$Disconnects = Get-WinEvent -FilterHashtable @{
+    LogName   = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
+    Id        = 40
+    StartTime = $StartTime
+} -ErrorAction SilentlyContinue
 
-[4] RDP TRANSPORT & SHORTPATH DROPS (RdpCoreTS)
+if ($Disconnects) {
+    $Disconnects | ForEach-Object {
+        $Code = if ($_.Message -match 'reason code (\d+)') { [int]$Matches[1] } else { -1 }
+        [PSCustomObject]@{
+            Time_CST     = To-CST $_.TimeCreated
+            Actual_Cause = Get-ReasonDescription $Code
+        }
+    } | Format-Table -AutoSize -Wrap
+} else {
+    Write-Host "HEALTHY: No session disconnects recorded." -ForegroundColor Green
+}
 
-Time_CST                Id LevelDisplayName Message                             
---------                -- ---------------- -------                             
-12/18/2026 08:50:03 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:49:28 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:40:51 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:34:28 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:29:52 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:26:01 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:25:07 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:24:48 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:24:46 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:21:10 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 08:20:02 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 07:50:35 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 07:50:34 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 07:24:33 PM 144 Warning          TCP socket was gracefully terminated
-12/18/2026 07:24:12 PM 144 Warning          TCP socket was gracefully terminate
+# 3. Network & UDP Shortpath Drops (Full Detail Extraction)
+Write-Host "[3] NETWORK & RDP TRANSPORT DROPS (DETAILED)" -ForegroundColor Yellow
+$NetEvents = Get-WinEvent -FilterHashtable @{
+    LogName   = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'
+    Level     = 2, 3
+    StartTime = $StartTime
+} -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne 144 } # Filter out routine TCP close noise
+
+if ($NetEvents) {
+    $NetEvents | Select-Object -First 10 | ForEach-Object {
+        $FullMsg = ($_.Message -replace "`r?`n", " ") -replace '\s+', ' '
+        $Summary = if ($FullMsg -match 'Shortpath|UDP|STUN|TURN') {
+            "UDP SHORTPATH DROP: $FullMsg"
+        } elseif ($FullMsg -match 'disconnect|network|timeout|closed') {
+            "NETWORK/TRANSPORT LOSS: $FullMsg"
+        } else {
+            $FullMsg
+        }
+        [PSCustomObject]@{
+            Time_CST       = To-CST $_.TimeCreated
+            EventID        = $_.Id
+            Network_Detail = $Summary
+        }
+    } | Format-Table -AutoSize -Wrap
+} else {
+    Write-Host "INFO: No explicit UDP Shortpath error events logged (check Reason Code 0 above for client-side drops)." -ForegroundColor Gray
+}
