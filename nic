@@ -1,40 +1,75 @@
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$stage = "C:\Temp\AzOfflineModules"
-New-Item -ItemType Directory -Path $stage -Force | Out-Null
-Save-Module -Name Az.Accounts, Az.Compute -Path $stage -Repository PSGallery -Force
-Compress-Archive -Path "$stage\*" -DestinationPath "C:\Temp\AzOfflineModules.zip" -Force
+# Audit AVD Session Host Disconnects, Reboots & Network Drops (Last 24 Hours - CST)
+$LookbackHours = 24
+$StartTime = (Get-Date).AddHours(-$LookbackHours)
+$CST = [System.TimeZoneInfo]::FindSystemTimeZoneById("Central Standard Time")
 
+function To-CST ($Date) {
+    if ($Date) {
+        return ([System.TimeZoneInfo]::ConvertTime($Date, $CST)).ToString("MM/dd/yyyy hh:mm:ss tt")
+    }
+    return "N/A"
+}
 
+Write-Host "==========================================================" -ForegroundColor Cyan
+Write-Host " AVD DISCONNECT & HOST HEALTH AUDIT : $env:COMPUTERNAME" -ForegroundColor Cyan
+Write-Host " Lookback: Last $LookbackHours Hours (CST)" -ForegroundColor Cyan
+Write-Host "==========================================================" -ForegroundColor Cyan
 
+# 1. Current Uptime & Active/Disconnected Sessions
+$OS = Get-CimInstance Win32_OperatingSystem
+$LastBootCST = To-CST $OS.LastBootUpTime
+Write-Host "`n[1] SYSTEM UPTIME & CURRENT SESSIONS" -ForegroundColor Yellow
+Write-Host "Last Boot (CST) : $LastBootCST"
+qwinsta 2>$null
 
+# 2. Reboots, Crashes & Service Stops (System Log)
+Write-Host "`n[2] REBOOTS, CRASHES & TERMSERVICE EVENTS" -ForegroundColor Yellow
+$SysEvents = Get-WinEvent -FilterHashtable @{
+    LogName   = 'System'
+    Id        = 41, 1074, 6005, 6008, 7031, 7034
+    StartTime = $StartTime
+} -ErrorAction SilentlyContinue | Where-Object {
+    $_.Id -in @(41, 1074, 6005, 6008) -or $_.Message -match 'TermService|Remote Desktop|wvchelper'
+}
 
-@echo off
-setlocal
-title Build Offline Azure Modules Zip
+if ($SysEvents) {
+    $SysEvents | Select-Object @{N='Time_CST';E={To-CST $_.TimeCreated}},
+        Id,
+        @{N='Source';E={$_.ProviderName}},
+        @{N='Summary';E={($_.Message -split "`r?`n")[0]}} | Format-Table -AutoSize
+} else {
+    Write-Host "No unexpected reboots, crashes, or TermService failures found." -ForegroundColor Green
+}
 
-echo ============================================================
-echo  DOWNLOADING Az.Accounts AND Az.Compute FOR OFFLINE USE
-echo ============================================================
-echo.
+# 3. Session Disconnect & Logoff Reasons (LocalSessionManager)
+Write-Host "[3] SESSION DISCONNECTS & LOGOFFS (LocalSessionManager)" -ForegroundColor Yellow
+$LSMEvents = Get-WinEvent -FilterHashtable @{
+    LogName   = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
+    Id        = 23, 24, 39, 40
+    StartTime = $StartTime
+} -ErrorAction SilentlyContinue
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; " ^
-    "$stage = 'C:\Temp\AzOfflineModules'; " ^
-    "$zip = 'C:\Temp\AzOfflineModules.zip'; " ^
-    "if (Test-Path $stage) { Remove-Item -Path $stage -Recurse -Force }; " ^
-    "New-Item -ItemType Directory -Path $stage -Force | Out-Null; " ^
-    "Write-Host 'Downloading Az.Accounts and Az.Compute...' -ForegroundColor Cyan; " ^
-    "Save-Module -Name Az.Accounts, Az.Compute -Path $stage -Repository PSGallery -Force -ErrorAction Stop; " ^
-    "Write-Host 'Creating zip archive...' -ForegroundColor Cyan; " ^
-    "Compress-Archive -Path \"$stage\*\" -DestinationPath $zip -Force -ErrorAction Stop; " ^
-    "Remove-Item -Path $stage -Recurse -Force; " ^
-    "Write-Host ('Done: ' + $zip) -ForegroundColor Green"
+if ($LSMEvents) {
+    $LSMEvents | Select-Object @{N='Time_CST';E={To-CST $_.TimeCreated}},
+        Id,
+        @{N='Details';E={($_.Message -replace "`r?`n", " ") -replace '\s+', ' '}} | Format-Table -Wrap
+} else {
+    Write-Host "No session disconnect/logoff events found in the last $LookbackHours hours." -ForegroundColor Green
+}
 
-if errorlevel 1 (
-    echo.
-    echo [ERROR] Download or zip failed. Check internet access and try again.
-)
+# 4. RDP Shortpath / Transport Drops (RemoteDesktopServices-RdpCoreTS)
+Write-Host "[4] RDP TRANSPORT & SHORTPATH DROPS (RdpCoreTS)" -ForegroundColor Yellow
+$RdpEvents = Get-WinEvent -FilterHashtable @{
+    LogName   = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'
+    Level     = 2, 3 # Error & Warning
+    StartTime = $StartTime
+} -ErrorAction SilentlyContinue
 
-echo.
-pause
-endlocal
+if ($RdpEvents) {
+    $RdpEvents | Select-Object -First 15 @{N='Time_CST';E={To-CST $_.TimeCreated}},
+        Id,
+        LevelDisplayName,
+        @{N='Message';E={($_.Message -split "`r?`n")[0]}} | Format-Table -Wrap
+} else {
+    Write-Host "No RdpCoreTS transport warnings or errors found." -ForegroundColor Green
+}
