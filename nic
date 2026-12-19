@@ -1,75 +1,50 @@
-# Audit AVD Session Host Disconnects, Reboots & Network Drops (Last 24 Hours - CST)
-$LookbackHours = 24
-$StartTime = (Get-Date).AddHours(-$LookbackHours)
-$CST = [System.TimeZoneInfo]::FindSystemTimeZoneById("Central Standard Time")
+  65538  Listen                      
 
-function To-CST ($Date) {
-    if ($Date) {
-        return ([System.TimeZoneInfo]::ConvertTime($Date, $CST)).ToString("MM/dd/yyyy hh:mm:ss tt")
-    }
-    return "N/A"
-}
+[2] REBOOTS, CRASHES & TERMSERVICE EVENTS
 
-Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host " AVD DISCONNECT & HOST HEALTH AUDIT : $env:COMPUTERNAME" -ForegroundColor Cyan
-Write-Host " Lookback: Last $LookbackHours Hours (CST)" -ForegroundColor Cyan
-Write-Host "==========================================================" -ForegroundColor Cyan
+Time_CST                 Id Source   Summary                                                                           
+--------                 -- ------   -------                                                                           
+12/18/2026 06:19:26 PM 6005 EventLog The Event log service was started.                                                
+12/18/2026 05:27:05 PM 1074 User32   The process C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5...
+12/18/2026 06:22:17 AM 6005 EventLog The Event log service was started.                                                
+12/17/2026 09:51:57 PM 1074 User32   The process C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5...
 
-# 1. Current Uptime & Active/Disconnected Sessions
-$OS = Get-CimInstance Win32_OperatingSystem
-$LastBootCST = To-CST $OS.LastBootUpTime
-Write-Host "`n[1] SYSTEM UPTIME & CURRENT SESSIONS" -ForegroundColor Yellow
-Write-Host "Last Boot (CST) : $LastBootCST"
-qwinsta 2>$null
 
-# 2. Reboots, Crashes & Service Stops (System Log)
-Write-Host "`n[2] REBOOTS, CRASHES & TERMSERVICE EVENTS" -ForegroundColor Yellow
-$SysEvents = Get-WinEvent -FilterHashtable @{
-    LogName   = 'System'
-    Id        = 41, 1074, 6005, 6008, 7031, 7034
-    StartTime = $StartTime
-} -ErrorAction SilentlyContinue | Where-Object {
-    $_.Id -in @(41, 1074, 6005, 6008) -or $_.Message -match 'TermService|Remote Desktop|wvchelper'
-}
+[3] SESSION DISCONNECTS & LOGOFFS (LocalSessionManager)
 
-if ($SysEvents) {
-    $SysEvents | Select-Object @{N='Time_CST';E={To-CST $_.TimeCreated}},
-        Id,
-        @{N='Source';E={$_.ProviderName}},
-        @{N='Summary';E={($_.Message -split "`r?`n")[0]}} | Format-Table -AutoSize
-} else {
-    Write-Host "No unexpected reboots, crashes, or TermService failures found." -ForegroundColor Green
-}
+Time_CST               Id Details                                                                                      
+--------               -- -------                                                                                      
+12/18/2026 05:27:19 PM 24 Remote Desktop Services: Session has been disconnected: User: ADHCSCINT\U333264 Session ID:  
+                          3 Source Network Address:                                                                    
+12/18/2026 05:27:19 PM 40 Session 3 has been disconnected, reason code 25                                              
+12/18/2026 05:27:18 PM 23 Remote Desktop Services: Session logoff succeeded: User: ADHCSCINT\U333264 Session ID: 3     
+12/18/2026 04:10:21 PM 40 Session 3 has been disconnected, reason code 5                                               
+12/18/2026 03:48:27 PM 24 Remote Desktop Services: Session has been disconnected: User: ADHCSCINT\U333264 Session ID:  
+                          3 Source Network Address:                                                                    
+12/18/2026 03:48:25 PM 40 Session 3 has been disconnected, reason code 0                                               
+12/18/2026 06:26:01 AM 40 Session 2 has been disconnected, reason code 12                                              
+12/17/2026 09:52:22 PM 24 Remote Desktop Services: Session has been disconnected: User: ADHCSCINT\U333264 Session ID:  
+                          2 Source Network Address:                                                                    
+12/17/2026 09:52:22 PM 40 Session 2 has been disconnected, reason code 25                                              
+12/17/2026 09:52:21 PM 23 Remote Desktop Services: Session logoff succeeded: User: ADHCSCINT\U333264 Session ID: 2     
 
-# 3. Session Disconnect & Logoff Reasons (LocalSessionManager)
-Write-Host "[3] SESSION DISCONNECTS & LOGOFFS (LocalSessionManager)" -ForegroundColor Yellow
-$LSMEvents = Get-WinEvent -FilterHashtable @{
-    LogName   = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
-    Id        = 23, 24, 39, 40
-    StartTime = $StartTime
-} -ErrorAction SilentlyContinue
 
-if ($LSMEvents) {
-    $LSMEvents | Select-Object @{N='Time_CST';E={To-CST $_.TimeCreated}},
-        Id,
-        @{N='Details';E={($_.Message -replace "`r?`n", " ") -replace '\s+', ' '}} | Format-Table -Wrap
-} else {
-    Write-Host "No session disconnect/logoff events found in the last $LookbackHours hours." -ForegroundColor Green
-}
+[4] RDP TRANSPORT & SHORTPATH DROPS (RdpCoreTS)
 
-# 4. RDP Shortpath / Transport Drops (RemoteDesktopServices-RdpCoreTS)
-Write-Host "[4] RDP TRANSPORT & SHORTPATH DROPS (RdpCoreTS)" -ForegroundColor Yellow
-$RdpEvents = Get-WinEvent -FilterHashtable @{
-    LogName   = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'
-    Level     = 2, 3 # Error & Warning
-    StartTime = $StartTime
-} -ErrorAction SilentlyContinue
-
-if ($RdpEvents) {
-    $RdpEvents | Select-Object -First 15 @{N='Time_CST';E={To-CST $_.TimeCreated}},
-        Id,
-        LevelDisplayName,
-        @{N='Message';E={($_.Message -split "`r?`n")[0]}} | Format-Table -Wrap
-} else {
-    Write-Host "No RdpCoreTS transport warnings or errors found." -ForegroundColor Green
-}
+Time_CST                Id LevelDisplayName Message                             
+--------                -- ---------------- -------                             
+12/18/2026 08:50:03 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:49:28 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:40:51 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:34:28 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:29:52 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:26:01 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:25:07 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:24:48 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:24:46 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:21:10 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 08:20:02 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 07:50:35 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 07:50:34 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 07:24:33 PM 144 Warning          TCP socket was gracefully terminated
+12/18/2026 07:24:12 PM 144 Warning          TCP socket was gracefully terminate
