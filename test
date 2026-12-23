@@ -1,0 +1,57 @@
+# ==========================================
+# SET THIS VARIABLE ONLY (Folder name in C:\Users)
+$ProfileFolderName = "jane.doe"
+# ==========================================
+
+$ErrorActionPreference = "Stop"
+$ProfilePath = "C:\Users\$ProfileFolderName"
+$BackupFolderName = "$ProfileFolderName.old_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+
+# 1. Verify the profile folder exists
+if (-not (Test-Path $ProfilePath)) {
+    Write-Warning "Profile folder '$ProfilePath' was not found. Exiting."
+    exit
+}
+
+# 2. Force log off any active or disconnected session for this user
+Write-Output "Checking for active/hung sessions for '$ProfileFolderName'..."
+$Sessions = quser 2>$null | Where-Object { $_ -match "\b$ProfileFolderName\b" }
+if ($Sessions) {
+    foreach ($Line in $Sessions) {
+        if ($Line -match '\s+(\d+)\s+(Active|Disc)') {
+            $SessionId = $Matches[1]
+            Write-Output "Logging off Session ID: $SessionId..."
+            logoff $SessionId
+            Start-Sleep -Seconds 5
+        }
+    }
+}
+
+# 3. Rename the profile folder (with timestamp so it never fails if a .old already exists)
+try {
+    Rename-Item -Path $ProfilePath -NewName $BackupFolderName -Force
+    Write-Output "Folder renamed to: C:\Users\$BackupFolderName"
+}
+catch {
+    Write-Error "Failed to rename folder. A process may still hold a lock—try rebooting the VM and running the script again. Error: $_"
+    exit
+}
+
+# 4. Remove the matching SID (and any .bak SID) from ProfileList in Registry
+$ProfileListKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+$FoundReg = $false
+
+Get-ChildItem $ProfileListKey | ForEach-Object {
+    $RegPath = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).ProfileImagePath
+    if ($RegPath -eq $ProfilePath) {
+        Remove-Item -Path $_.PSPath -Recurse -Force
+        Write-Output "Removed Registry Key: $($_.PSChildName)"
+        $FoundReg = $true
+    }
+}
+
+if (-not $FoundReg) {
+    Write-Warning "No matching Registry key found for '$ProfilePath' (may have already been removed)."
+}
+
+Write-Output "Done! The user can now log back in to build a fresh profile."
