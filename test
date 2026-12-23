@@ -1,2 +1,13 @@
-Stop-Service -Name WSearch -Force -ErrorAction SilentlyContinue
-Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like "*U555186*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+# 1. Find the SID matching U555186 from ProfileList
+$ProfilePath = "C:\Users\U555186"
+$SID = (Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" | Where-Object {
+    (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).ProfileImagePath -eq $ProfilePath
+}).PSChildName
+
+# 2. Force garbage collection and unload the user's registry hives
+[gc]::Collect()
+reg unload "HKU\$SID" 2>$null
+reg unload "HKU\${SID}_Classes" 2>$null
+
+# 3. Also stop User State / AppX services temporarily
+Stop-Service -Name "StateRepository", "AppXSvc" -Force -ErrorAction SilentlyContinue
