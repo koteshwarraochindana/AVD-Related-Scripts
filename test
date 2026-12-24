@@ -1,3 +1,1 @@
-whoami /priv | Select-String "SeDebugPrivilege"
-Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name EnableLUA
-Test-Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\TaskManager"
+Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name ConsentPromptBehaviorUser
